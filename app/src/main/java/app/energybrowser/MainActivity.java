@@ -15,9 +15,18 @@ import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.*;
 import android.widget.*;
+import android.content.ContentValues;
+import android.content.SharedPreferences;
+import android.provider.MediaStore;
+
+import androidx.webkit.ProxyConfig;
+import androidx.webkit.ProxyController;
+import androidx.webkit.WebViewFeature;
 
 import org.json.JSONArray;
 
+import java.io.*;
+import java.net.*;
 import java.util.*;
 
 public class MainActivity extends Activity {
@@ -49,6 +58,7 @@ public class MainActivity extends Activity {
         bar.addView(button("⌂", v -> web.loadUrl(HOME)));
         bar.addView(button("↻", v -> web.reload()));
         bar.addView(button("⬇", v -> findVideos()));
+        bar.addView(button("⚙", v -> proxySettings()));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         web = new WebView(this);
@@ -70,7 +80,8 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
         }
 
-        if (state == null || web.restoreState(state) == null) web.loadUrl(HOME);
+        boolean restored = state != null && web.restoreState(state) != null;
+        applyProxy(restored ? null : () -> web.loadUrl(HOME));
     }
 
     private Button button(String text, View.OnClickListener click) {
@@ -199,7 +210,89 @@ public class MainActivity extends Activity {
         });
     }
 
+    private SharedPreferences prefs() {
+        return getSharedPreferences("proxy", MODE_PRIVATE);
+    }
+
+    private void applyProxy(Runnable then) {
+        Runnable done = then != null ? then : () -> { };
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            if (!prefs().getString("host", "").isEmpty()) {
+                toast("WebView گوشی قدیمی است؛ Android System WebView را به‌روز کنید");
+            }
+            done.run();
+            return;
+        }
+        String host = prefs().getString("host", "");
+        if (host.isEmpty()) {
+            ProxyController.getInstance().clearProxyOverride(getMainExecutor24(), done);
+            return;
+        }
+        String scheme = prefs().getBoolean("socks", false) ? "socks://" : "http://";
+        try {
+            ProxyConfig config = new ProxyConfig.Builder()
+                    .addProxyRule(scheme + host + ":" + prefs().getInt("port", 0))
+                    .build();
+            ProxyController.getInstance().setProxyOverride(config, getMainExecutor24(), done);
+        } catch (IllegalArgumentException e) {
+            toast("آدرس پروکسی درست نیست");
+        }
+    }
+
+    private java.util.concurrent.Executor getMainExecutor24() {
+        return this::runOnUiThread;
+    }
+
+    private void proxySettings() {
+        LinearLayout form = new LinearLayout(this);
+        form.setOrientation(LinearLayout.VERTICAL);
+        EditText host = new EditText(this);
+        host.setHint("آدرس پروکسی (مثلاً 127.0.0.1)");
+        host.setSingleLine(true);
+        host.setText(prefs().getString("host", ""));
+        EditText port = new EditText(this);
+        port.setHint("پورت");
+        port.setInputType(android.text.InputType.TYPE_CLASS_NUMBER);
+        int saved = prefs().getInt("port", 0);
+        if (saved > 0) port.setText(String.valueOf(saved));
+        CheckBox socks = new CheckBox(this);
+        socks.setText("SOCKS (خاموش = HTTP)");
+        socks.setChecked(prefs().getBoolean("socks", false));
+        form.addView(host);
+        form.addView(port);
+        form.addView(socks);
+
+        new AlertDialog.Builder(this)
+                .setTitle("تنظیم پروکسی")
+                .setView(form)
+                .setPositiveButton("ذخیره", (d, w) -> {
+                    String h = host.getText().toString().trim();
+                    int number = 0;
+                    try {
+                        number = Integer.parseInt(port.getText().toString().trim());
+                    } catch (NumberFormatException ignored) {
+                    }
+                    if (h.isEmpty() || h.matches(".*[\\s/].*") || number < 1 || number > 65535) {
+                        toast("آدرس یا پورت درست نیست");
+                        return;
+                    }
+                    prefs().edit().putString("host", h).putInt("port", number)
+                            .putBoolean("socks", socks.isChecked()).apply();
+                    applyProxy(() -> web.reload());
+                })
+                .setNeutralButton("خاموش کردن", (d, w) -> {
+                    prefs().edit().clear().apply();
+                    applyProxy(() -> web.reload());
+                })
+                .setNegativeButton("لغو", null)
+                .show();
+    }
+
     private void download(String url, String disposition, String mime) {
+        if (!prefs().getString("host", "").isEmpty()) {
+            downloadThroughProxy(url, disposition, mime);
+            return;
+        }
         try {
             String name = URLUtil.guessFileName(url, disposition, mime);
             DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
@@ -215,6 +308,91 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             toast("دانلود ناموفق بود: " + e.getMessage());
         }
+    }
+
+    // Android's DownloadManager ignores the app's proxy, so fetch the file ourselves.
+    private void downloadThroughProxy(String url, String disposition, String mime) {
+        String name = URLUtil.guessFileName(url, disposition, mime);
+        String agent = web.getSettings().getUserAgentString();
+        String referer = web.getUrl();
+        Proxy.Type type = prefs().getBoolean("socks", false) ? Proxy.Type.SOCKS : Proxy.Type.HTTP;
+        String proxyHost = prefs().getString("host", "");
+        int proxyPort = prefs().getInt("port", 0);
+        toast("دانلود شروع شد؛ برنامه را نبندید: " + name);
+
+        new Thread(() -> {
+            Uri item = null;
+            File file = null;
+            String message;
+            HttpURLConnection c = null;
+            try {
+                Proxy proxy = new Proxy(type, new InetSocketAddress(proxyHost, proxyPort));
+                String next = url;
+                for (int hop = 0; ; hop++) {
+                    c = (HttpURLConnection) new URL(next).openConnection(proxy);
+                    c.setInstanceFollowRedirects(false);
+                    c.setConnectTimeout(30000);
+                    c.setReadTimeout(30000);
+                    c.setRequestProperty("User-Agent", agent);
+                    c.setRequestProperty("Accept-Encoding", "identity");
+                    if (referer != null) c.setRequestProperty("Referer", referer);
+                    String cookie = CookieManager.getInstance().getCookie(next);
+                    if (cookie != null) c.setRequestProperty("Cookie", cookie);
+                    int code = c.getResponseCode();
+                    String location = c.getHeaderField("Location");
+                    if (code >= 300 && code < 400 && location != null && hop < 5) {
+                        next = new URL(new URL(next), location).toString();
+                        c.disconnect();
+                        continue;
+                    }
+                    if (code != 200) throw new IOException("HTTP " + code);
+                    break;
+                }
+
+                OutputStream out;
+                if (Build.VERSION.SDK_INT >= 29) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                    item = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (item == null) throw new IOException("cannot create file");
+                    out = getContentResolver().openOutputStream(item);
+                } else {
+                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    dir.mkdirs();
+                    File target = new File(dir, name);
+                    for (int n = 1; target.exists(); n++) target = new File(dir, n + "-" + name);
+                    file = target;
+                    out = new FileOutputStream(file);
+                }
+
+                long expected = c.getContentLengthLong();
+                long total = 0;
+                try (InputStream in = c.getInputStream(); OutputStream o = out) {
+                    byte[] buffer = new byte[65536];
+                    for (int n; (n = in.read(buffer)) != -1; ) {
+                        o.write(buffer, 0, n);
+                        total += n;
+                    }
+                }
+                if (expected >= 0 && total != expected) throw new IOException("incomplete");
+
+                if (item != null) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                    getContentResolver().update(item, values, null, null);
+                }
+                message = "دانلود تمام شد: " + name;
+            } catch (Exception e) {
+                if (item != null) getContentResolver().delete(item, null, null);
+                if (file != null) file.delete();
+                message = "دانلود ناموفق بود: " + e.getMessage();
+            } finally {
+                if (c != null) c.disconnect();
+            }
+            String text = message;
+            runOnUiThread(() -> toast(text));
+        }).start();
     }
 
     private void toast(String text) {
