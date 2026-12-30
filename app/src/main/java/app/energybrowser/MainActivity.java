@@ -247,7 +247,7 @@ public class MainActivity extends Activity {
         LinearLayout form = new LinearLayout(this);
         form.setOrientation(LinearLayout.VERTICAL);
         EditText host = new EditText(this);
-        host.setHint("آدرس پروکسی (مثلاً 127.0.0.1)");
+        host.setHint("آدرس پروکسی یا لینک SOCKS تلگرام");
         host.setSingleLine(true);
         host.setText(prefs().getString("host", ""));
         EditText port = new EditText(this);
@@ -267,17 +267,35 @@ public class MainActivity extends Activity {
                 .setView(form)
                 .setPositiveButton("ذخیره", (d, w) -> {
                     String h = host.getText().toString().trim();
+                    String portText = port.getText().toString().trim();
+                    boolean useSocks = socks.isChecked();
+                    // Accept pasted Telegram links: tg://socks?... or https://t.me/socks?...
+                    if (h.contains("://") || h.startsWith("t.me/")) {
+                        Uri link = Uri.parse(h.startsWith("t.me/") ? "https://" + h : h);
+                        boolean isSocks = "socks".equals(link.getHost()) || "/socks".equals(link.getPath());
+                        if (!isSocks || !link.isHierarchical()) {
+                            toast("فقط لینک SOCKS کار می‌کند؛ MTProto مخصوص خود تلگرام است");
+                            return;
+                        }
+                        if (link.getQueryParameter("user") != null || link.getQueryParameter("pass") != null) {
+                            toast("پروکسی دارای رمز پشتیبانی نمی‌شود");
+                            return;
+                        }
+                        h = String.valueOf(link.getQueryParameter("server")).trim();
+                        portText = String.valueOf(link.getQueryParameter("port")).trim();
+                        useSocks = true;
+                    }
                     int number = 0;
                     try {
-                        number = Integer.parseInt(port.getText().toString().trim());
+                        number = Integer.parseInt(portText);
                     } catch (NumberFormatException ignored) {
                     }
-                    if (h.isEmpty() || h.matches(".*[\\s/].*") || number < 1 || number > 65535) {
+                    if (h.isEmpty() || h.equals("null") || h.matches(".*[\\s/].*") || number < 1 || number > 65535) {
                         toast("آدرس یا پورت درست نیست");
                         return;
                     }
                     prefs().edit().putString("host", h).putInt("port", number)
-                            .putBoolean("socks", socks.isChecked()).apply();
+                            .putBoolean("socks", useSocks).apply();
                     applyProxy(() -> web.reload());
                 })
                 .setNeutralButton("خاموش کردن", (d, w) -> {
