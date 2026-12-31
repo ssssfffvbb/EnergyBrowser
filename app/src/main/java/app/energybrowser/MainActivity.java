@@ -14,6 +14,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.inputmethod.EditorInfo;
 import android.webkit.*;
+import android.webkit.CookieManager;
 import android.widget.*;
 import android.content.ContentValues;
 import android.content.SharedPreferences;
